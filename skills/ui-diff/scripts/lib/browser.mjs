@@ -70,16 +70,68 @@ const manifestJs = (selector) => `(() => {
   return out;
 })()`;
 
+function resolveStorage(opt) {
+  const entries = {};
+  const fromTheme = opt.themeStorage?.[opt.theme || 'light'];
+  if (fromTheme && typeof fromTheme === 'object') Object.assign(entries, fromTheme);
+  if (opt.storage) {
+    for (const pair of String(opt.storage).split(',')) {
+      const idx = pair.indexOf('=');
+      if (idx > 0) entries[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
+    }
+  }
+  return entries;
+}
+
+function rgbLuminance(cssColor) {
+  const m = String(cssColor || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+  if (!m || (m[4] !== undefined && Number(m[4]) === 0)) return null;
+  const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])].map((v) => v / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
 // Opens the page, makes it render deterministically, then writes <out>.png and <out>.json.
 export async function capture({ ab, evalJson }, url, opt, pngPath, jsonPath, phase = () => {}) {
   ab('set', 'viewport', String(opt.width), String(opt.height));
-  // Pin theme and ask for reduced motion: motion libraries often drive colours and transforms
-  // from JS/scroll state, which `animation:none` alone does not stop.
-  ab('set', 'media', opt.theme || 'light', 'reduced-motion');
+  // Pin theme and ask for reduced motion (unless --keep-motion): motion libraries often drive
+  // colours and transforms from JS/scroll state, which `animation:none` alone does not stop.
+  ab('set', 'media', ...(opt.keepMotion ? [opt.theme || 'light'] : [opt.theme || 'light', 'reduced-motion']));
   ab('open', url); phase('open');
   // Not networkidle: dev-server HMR sockets, maps and analytics keep the network busy, so it
   // often only ends at its 25s timeout. Wait for load, then for what actually paints.
   ab('wait', '--load', 'load'); phase('load');
+  const storage = resolveStorage(opt);
+  if (Object.keys(storage).length) {
+    const applied = evalJson(`(() => {
+      try {
+        const entries = ${JSON.stringify(storage)};
+        for (const [k, v] of Object.entries(entries)) localStorage.setItem(k, String(v));
+        return true;
+      } catch {
+        return false;
+      }
+    })()`);
+    if (applied) {
+      ab('reload');
+      ab('wait', '--load', 'load'); phase('storage-reload');
+    }
+  }
+  let darkWarning = '';
+  if (opt.theme === 'dark') {
+    const probe = evalJson(`(() => {
+      const root = document.documentElement;
+      const body = document.body || root;
+      const htmlDark = root.classList.contains('dark') || root.getAttribute('data-theme') === 'dark' || root.style.colorScheme === 'dark';
+      return { htmlDark, bodyBg: getComputedStyle(body).backgroundColor, rootBg: getComputedStyle(root).backgroundColor };
+    })()`);
+    if (opt.themeStorage?.dark && !probe.htmlDark) {
+      throw new Error(`--theme dark with themeStorage.dark did not activate dark mode on <html> (no .dark class, data-theme="dark", or color-scheme:dark)`);
+    }
+    const lum = rgbLuminance(probe.bodyBg) ?? rgbLuminance(probe.rootBg);
+    if (!probe.htmlDark && lum !== null && lum > 0.85) {
+      darkWarning = `--theme dark requested, but page background is still light (${probe.bodyBg}) and <html> has no .dark class; if the app reads theme from localStorage, set "themeStorage" in .ui-diff.json or pass --storage "theme=dark"`;
+    }
+  }
   // Park the pointer in a corner so no hover state differs between captures.
   ab('mouse', 'move', '0', '0');
   // Lazy images below the fold never load in an unscrolled page, so they would show up blank
@@ -93,19 +145,21 @@ export async function capture({ ab, evalJson }, url, opt, pngPath, jsonPath, pha
     ]);
     return true;
   })()`); phase('fonts+images');
-  // Freeze CSS animations, transitions and the caret. Web Animations API and JS-started
-  // animations ignore the stylesheet, so also pause every animation at time 0: both captures
-  // then land on the same frame.
+  // Freeze CSS animations, transitions and the caret (unless --keep-motion). Web Animations API
+  // and JS-started animations ignore the stylesheet, so also pause every animation at time 0.
   evalJson(`(() => {
     const s = document.createElement('style');
     // nextjs-portal: the Next.js dev-tools badge ("N" / "4 Issues"), dev-server only and live.
-    s.textContent = '*,*::before,*::after{animation:none!important;transition:none!important;caret-color:transparent!important}nextjs-portal{display:none!important}';
+    const motion = ${opt.keepMotion ? "''" : "'*,*::before,*::after{animation:none!important;transition:none!important;caret-color:transparent!important}'"};
+    s.textContent = motion + 'nextjs-portal{display:none!important}';
     document.head.appendChild(s);
-    const pause = () => document.getAnimations().forEach((a) => { try { a.pause(); a.currentTime = 0; } catch {} });
-    pause();
-    // Motion code can start new animations later (e.g. when the full-page capture brings an
-    // element "into view"); keep pausing them.
-    setInterval(pause, 16);
+    if (${!opt.keepMotion}) {
+      const pause = () => document.getAnimations().forEach((a) => { try { a.pause(); a.currentTime = 0; } catch {} });
+      pause();
+      // Motion code can start new animations later (e.g. when the full-page capture brings an
+      // element "into view"); keep pausing them.
+      setInterval(pause, 16);
+    }
     return true;
   })()`);
   // Fixed-position elements (header, cookie banner) are placed relative to the viewport, so a
@@ -163,7 +217,7 @@ export async function capture({ ab, evalJson }, url, opt, pngPath, jsonPath, pha
   fs.rmSync(warm, { force: true });
   phase(`settled=${settled} after ${tries} shot(s), manifest ${manifest.length} elements, ${volatileCells.size} volatile cells`);
   fs.writeFileSync(jsonPath, JSON.stringify({ pinnedFixed, settled, hidden: opt.hide ? `${opt.hide} (${hiddenCount})` : '', volatileCells: [...volatileCells], volatileProps: [...volatileProps], elements: manifest }));
-  return { pinnedFixed, settled, hidden: opt.hide ? `${opt.hide} (${hiddenCount} element(s))` : '' };
+  return { pinnedFixed, settled, hidden: opt.hide ? `${opt.hide} (${hiddenCount} element(s))` : '', darkWarning };
 }
 
 // Same page, consecutive manifests: element order is identical, so compare by index.

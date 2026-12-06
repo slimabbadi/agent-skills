@@ -42,7 +42,10 @@ The step is done when the report lists exactly the changes you intended, and eve
 
 - `⚠ page kept changing between shots` means live content (animations, carousels, timers). Hide it with `--hide "<css selectors>"`, or scope the check with `--selector <css>` to the element you changed.
 - Consent banners and chat widgets belong in `--hide`. Hidden elements are always listed in the report.
-- Project defaults go in `.ui-diff.json` in the working directory, for example `{ "hide": "#cookie-banner", "width": 1440 }`. Flags override it.
+- Project defaults go in `.ui-diff.json` in the working directory, for example `{ "hide": "#cookie-banner", "width": 1440, "themeStorage": { "dark": { "theme": "dark" }, "light": { "theme": "light" } } }`. Flags override it.
+- `baseline` stores its capture options (`width`, `height`, `theme`, `selector`, `hide`, `storage`, `keepFixed`, `keepMotion`) inside `<slug>-before.json`, and `check` inherits them automatically unless overridden on the CLI.
+- For apps that store theme in `localStorage` (such as `next-themes` with `defaultTheme="light"`), configure `themeStorage` in `.ui-diff.json` or pass `--storage "theme=dark"`. When `themeStorage.dark` is set, `--theme dark` fails with exit 2 if `<html>` never receives dark mode instead of silently capturing light mode.
+- Pass `--keep-motion` when comparing motion or animations that `reduced-motion` would disable.
 - `position:fixed` elements are pinned where they sit on the page, so they stay in the comparison.
 - Captures go to `.ui-diff/` in the working directory. That folder ignores itself in git.
 - Run `$UI_DIFF` with no arguments to print all flags.
