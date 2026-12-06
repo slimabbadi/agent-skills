@@ -40,14 +40,25 @@ process.on('unhandledRejection', die);
 const { default: sharp } = await import('./lib/sharp.mjs');
 
 const [mode, url, ...rest] = process.argv.slice(2);
-const opt = { name: 'default', width: 1280, height: 800, selector: '', theme: 'light', budget: 400, show: '', hide: '', reuse: false, keepFixed: false };
-// Project defaults, e.g. { "hide": "#cookie-banner", "width": 1440 }.
-if (fs.existsSync('.ui-diff.json')) Object.assign(opt, JSON.parse(fs.readFileSync('.ui-diff.json', 'utf8')));
+const opt = { name: 'default', width: 1280, height: 800, selector: '', theme: 'light', budget: 400, show: '', hide: '', storage: '', themeStorage: null, reuse: false, keepFixed: false, keepMotion: false };
+const KNOWN_CONFIG_KEYS = new Set(Object.keys(opt));
+// Project defaults, e.g. { "hide": "#cookie-banner", "width": 1440, "themeStorage": { "dark": { "theme": "dark" } } }.
+if (fs.existsSync('.ui-diff.json')) {
+  const cfg = JSON.parse(fs.readFileSync('.ui-diff.json', 'utf8'));
+  const unknown = Object.keys(cfg ?? {}).filter((k) => !KNOWN_CONFIG_KEYS.has(k));
+  if (unknown.length) {
+    console.error(`✗ unknown key(s) in .ui-diff.json: ${unknown.join(', ')}`);
+    finish(2);
+  }
+  Object.assign(opt, cfg);
+}
+const cliSet = new Set();
 for (let i = 0; i < rest.length; i++) {
   const k = rest[i].replace(/^--/, '');
-  if (k === 'reuse') opt.reuse = true;
-  else if (k === 'keep-fixed') opt.keepFixed = true;
-  else opt[k] = rest[++i];
+  if (k === 'reuse') { opt.reuse = true; cliSet.add('reuse'); }
+  else if (k === 'keep-fixed') { opt.keepFixed = true; cliSet.add('keepFixed'); }
+  else if (k === 'keep-motion') { opt.keepMotion = true; cliSet.add('keepMotion'); }
+  else { opt[k] = rest[++i]; cliSet.add(k); }
 }
 if (!['baseline', 'check'].includes(mode) || !url) {
   console.error(`usage: ui-diff.mjs baseline|check <url> [options]
@@ -55,8 +66,10 @@ if (!['baseline', 'check'].includes(mode) || !url) {
   --selector <css>     compare one element instead of the full page
   --width/--height <n> viewport (default 1280x800)
   --theme light|dark   prefers-color-scheme (default light)
+  --storage "k=v,..."  localStorage entries applied before capture (reloads once)
   --hide "<css,css>"   hide elements (consent banners, live widgets); always reported
   --keep-fixed         leave position:fixed elements unpinned
+  --keep-motion        do not emulate reduced-motion or freeze animations
   --budget <n>         max image tokens for the review image (default 400)
   --show all           also show regions explained only by layout
   --reuse              re-diff the saved after-capture without capturing again
@@ -74,11 +87,14 @@ if (!fs.existsSync(path.join(DIR, '.gitignore'))) fs.writeFileSync(path.join(DIR
 const file = (s, ext = 'png') => path.join(DIR, `${opt.name}-${s}.${ext}`);
 // One browser session per run, so parallel agents never share a page.
 browser = makeBrowser(`ui-diff-${process.pid}`);
-function captureNotes({ pinnedFixed, settled, hidden }) {
+function captureNotes({ pinnedFixed, settled, hidden, darkWarning }) {
   if (hidden) console.log(`  hidden, not compared: ${hidden}`);
   if (pinnedFixed.length && mode === 'baseline') console.log(`  pinned fixed element(s) at their viewport position: ${pinnedFixed.join('; ')}`);
   if (!settled) console.log('  ⚠ page kept changing between shots; expect noise (animated or live content)');
+  if (darkWarning) console.log(`  ⚠ ${darkWarning}`);
 }
+
+const INHERIT_KEYS = ['width', 'height', 'theme', 'selector', 'hide', 'keepFixed', 'keepMotion', 'storage'];
 
 if (mode === 'baseline') {
   const cap = await capture(browser, url, opt, file('before'), file('before', 'json'), phase);
@@ -90,6 +106,7 @@ if (mode === 'baseline') {
   const cells = (await changedCells(file('before'), file('before2'))) ?? [];
   m1.volatileCells = [...new Set([...m1.volatileCells, ...m2.volatileCells, ...cells])];
   m1.volatileProps = [...new Set([...m1.volatileProps, ...m2.volatileProps, ...styleChanges(m1.elements, m2.elements)])];
+  m1.captureOpt = Object.fromEntries(INHERIT_KEYS.map((k) => [k, opt[k]]));
   fs.writeFileSync(file('before', 'json'), JSON.stringify(m1));
   for (const f of [file('before2'), file('before2', 'json')]) fs.rmSync(f, { force: true });
   phase(`baseline volatility: ${m1.volatileCells.length} cells, ${m1.volatileProps.length} props`);
@@ -104,6 +121,15 @@ if (!fs.existsSync(file('before')) || !fs.existsSync(file('before', 'json'))) {
   finish(2);
 }
 const readManifest = (s) => JSON.parse(fs.readFileSync(file(s, 'json'), 'utf8'));
+const baselineOpt = readManifest('before').captureOpt;
+if (baselineOpt) {
+  for (const k of INHERIT_KEYS) {
+    if (!cliSet.has(k) && baselineOpt[k] !== undefined) opt[k] = baselineOpt[k];
+    else if (cliSet.has(k) && (k === 'width' || k === 'theme') && String(opt[k]) !== String(baselineOpt[k])) {
+      console.error(`⚠ check --${k} (${opt[k]}) differs from baseline (${baselineOpt[k]}); diff may flag the whole page`);
+    }
+  }
+}
 if (!opt.reuse) captureNotes(await capture(browser, url, opt, file('after'), file('after', 'json'), phase));
 
 const [mb, ma] = await Promise.all([sharp(file('before')).metadata(), sharp(file('after')).metadata()]);
